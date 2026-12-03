@@ -1,0 +1,330 @@
+diff --git a/package/base-files/Makefile b/package/base-files/Makefile
+index 910a3da..5bf928a 100644
+--- a/package/base-files/Makefile
++++ b/package/base-files/Makefile
+@@ -50,7 +50,7 @@ define Package/base-files
+ 	+ucode +ucode-mod-fs +ucode-mod-digest
+   TITLE:=Base filesystem for OpenWrt
+   URL:=https://openwrt.org/
+-  VERSION:=$(PKG_RELEASE)~$(lastword $(subst -, ,$(REVISION)))
++  VERSION:=$(PKG_RELEASE)-r1
+ endef
+ 
+ define Package/base-files/conffiles
+@@ -263,7 +263,7 @@ ifneq ($(CONFIG_USE_APK),)
+ 
+ 	rm -f $(1)/etc/uci-defaults/13_fix-group-user
+ 	rm -f $(1)/sbin/pkg_check
+-	echo $(PKG_RELEASE)~$(lastword $(subst -, ,$(REVISION))) >$(STAGING_DIR)/base-files.version
++	echo $(PKG_RELEASE)-r1 >$(STAGING_DIR)/base-files.version
+ else
+ 	$(if $(CONFIG_CLEAN_IPKG),, \
+ 		mkdir -p $(1)/etc/opkg; \
+diff --git a/package/base-files/files/lib/upgrade/nand.sh b/package/base-files/files/lib/upgrade/nand.sh
+index a768abf..1bcb639 100644
+--- a/package/base-files/files/lib/upgrade/nand.sh
++++ b/package/base-files/files/lib/upgrade/nand.sh
+@@ -341,7 +341,7 @@ nand_upgrade_tar() {
+ 			# These devices brick if the kernel partition is erased.
+ 			# Hence only invalidate kernel for now.
+ 			dd if=/dev/zero bs=4096 count=1 2> /dev/null | \
+-				mtd write - "$CI_KERNPART"
++				mtd write - "$CI_KERNPART" || return 1
+ 		else
+ 			ubi_kernel_length="$kernel_length"
+ 		fi
+@@ -354,23 +354,23 @@ nand_upgrade_tar() {
+ 		local ubidev="$( nand_find_ubi "${CI_ROOT_UBIPART:-$CI_UBIPART}" )"
+ 		local root_ubivol="$( nand_find_volume $ubidev "$CI_ROOTPART" )"
+ 		$cmd < "$tar_file" | tar xOf - "$board_dir/root" | \
+-			ubiupdatevol /dev/$root_ubivol -s "$rootfs_length" -
++			ubiupdatevol /dev/$root_ubivol -s "$rootfs_length" - || return 1
+ 	fi
+ 	if [ "$kernel_length" ]; then
+ 		if [ "$kernel_mtd" ]; then
+ 			if [ "$jffs2_markers" = 1 ]; then
+-				flash_erase -j "/dev/mtd${kernel_mtd}" 0 0
++				flash_erase -j "/dev/mtd${kernel_mtd}" 0 0 || return 1
+ 				$cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
+-					nandwrite "/dev/mtd${kernel_mtd}" -
++					nandwrite "/dev/mtd${kernel_mtd}" - || return 1
+ 			else
+ 				$cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
+-					mtd write - "$CI_KERNPART"
++					mtd write - "$CI_KERNPART" || return 1
+ 			fi
+ 		else
+ 			local ubidev="$( nand_find_ubi "${CI_KERN_UBIPART:-$CI_UBIPART}" )"
+ 			local kern_ubivol="$( nand_find_volume $ubidev "$CI_KERNPART" )"
+ 			$cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
+-				ubiupdatevol /dev/$kern_ubivol -s "$kernel_length" -
++				ubiupdatevol /dev/$kern_ubivol -s "$kernel_length" - || return 1
+ 		fi
+ 	fi
+ 
+diff --git a/target/linux/sanechips/base-files/lib/upgrade/platform.sh b/target/linux/sanechips/base-files/lib/upgrade/platform.sh
+index 4c4ef70..5daa98b 100644
+--- a/target/linux/sanechips/base-files/lib/upgrade/platform.sh
++++ b/target/linux/sanechips/base-files/lib/upgrade/platform.sh
+@@ -231,6 +231,7 @@ f670l_boot_openwrt_bank() {
+ 
+ 	[ -n "$mtd" ] || return 1
+ 	dd if=/dev/mtd$mtd of=$others bs=128k count=1 2>/dev/null || return 1
++	[ "$(wc -c < "$others")" = 131072 ] || return 1
+ 	case "$(dd if=$others bs=24 count=1 2>/dev/null)" in
+ 	"BootImageNum=0x00000001,") return 0 ;;
+ 	"BootImageNum=0x00000000,") ;;
+@@ -239,11 +240,57 @@ f670l_boot_openwrt_bank() {
+ 		return 1
+ 		;;
+ 	esac
++	[ "$1" = check ] && return 0
+ 	printf "BootImageNum=0x00000001," | \
+-		dd of=$others bs=24 count=1 conv=notrunc 2>/dev/null
++		dd of=$others bs=24 count=1 conv=notrunc 2>/dev/null || return 1
+ 	mtd write $others others
+ }
+ 
++f670l_check_image() {
++	local file="$1" dir="sysupgrade-zte_zxhn-f670l"
++	local cmd="$(identify_if_gzip "$file")cat"
++	local kernel_size header_crc payload_crc size_fields
++
++	nand_verify_if_gzip_file "$file" "$cmd" || return 1
++	nand_verify_tar_file "$file" "$cmd" || return 1
++	[ "$($cmd < "$file" | tar tf - | grep -m 1 '^sysupgrade-.*/$')" = "$dir/" ] || return 1
++	$cmd < "$file" | tar xOf - "$dir/CONTROL" | grep -qx 'BOARD=zte_zxhn-f670l' || return 1
++	[ "$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=16 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = 999999994444444455555555aaaaaaaa ] || return 1
++	[ "$(identify_tar "$file" "$cmd" "$dir/root")" = squashfs ] || return 1
++	kernel_size="$($cmd < "$file" | tar xOf - "$dir/kernel" | wc -c)"
++	[ "$kernel_size" -ge 262144 ] && [ "$kernel_size" -le $((0x620000)) ] &&
++		[ $((kernel_size % 0x20000)) -eq 0 ] || return 1
++
++	# The bootloader checks the bank header and the immutable kernel payload.
++	# Reject mismatched bank geometry and CRC ranges before erasing anything.
++	size_fields="$({
++		h3600_u32le "$kernel_size"
++		h3600_u32le "$((kernel_size - 0x168))"
++		h3600_u32le 0x168
++	} | hexdump -v -e '1/1 "%02x"')"
++	[ "$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=1 skip=$((0x6c)) count=12 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = "$size_fields" ] || return 1
++	[ "$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=1 skip=$((0x98)) count=8 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = 0000a00300000002 ] || return 1
++
++	header_crc="$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=1 skip=$((0x3c)) count=$((0x108 - 0x3c)) 2>/dev/null |
++		h3600_crc32 | hexdump -v -e '1/1 "%02x"')"
++	[ "$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=1 skip=$((0x108)) count=4 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = "$header_crc" ] || {
++		echo "Invalid image: ZTE bank header CRC mismatch"
++		return 1
++	}
++	payload_crc="$($cmd < "$file" | tar xOf - "$dir/kernel" |
++		tail -c +$((0x168 + 1)) | h3600_crc32 | hexdump -v -e '1/1 "%02x"')"
++	[ "$($cmd < "$file" | tar xOf - "$dir/kernel" 2>/dev/null |
++		dd bs=1 skip=$((0x78)) count=4 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = "$payload_crc" ] || {
++		echo "Invalid image: ZTE bank payload CRC mismatch"
++		return 1
++	}
++}
++
+ platform_check_image() {
+ 	local board=$(board_name)
+ 
+@@ -253,7 +300,7 @@ platform_check_image() {
+ 		return $?
+ 		;;
+ 	zte,zxhn-f670l)
+-		nand_do_platform_check "zte_zxhn-f670l" "$1"
++		f670l_check_image "$1"
+ 		return $?
+ 		;;
+ 	esac
+@@ -269,8 +316,15 @@ platform_do_upgrade() {
+ 		h3600_do_upgrade "$1"
+ 		;;
+ 	zte,zxhn-f670l)
+-		f670l_boot_openwrt_bank || nand_do_upgrade_failed
+-		nand_do_upgrade "$1"
++		f670l_check_image "$1" &&
++			[ -n "$(find_mtd_index kernel)" ] &&
++			[ -n "$(find_mtd_index ubi)" ] || { nand_do_upgrade_failed; return 1; }
++		f670l_boot_openwrt_bank check || { nand_do_upgrade_failed; return 1; }
++		sync
++		nand_do_flash_file "$1" || { nand_do_upgrade_failed; return 1; }
++		sync
++		f670l_boot_openwrt_bank || { nand_do_upgrade_failed; return 1; }
++		nand_do_upgrade_success
+ 		;;
+ 	*)
+ 		default_do_upgrade "$1"
+diff --git a/target/linux/sanechips/config-6.18 b/target/linux/sanechips/config-6.18
+index 65605ac..3a5eb6d 100644
+--- a/target/linux/sanechips/config-6.18
++++ b/target/linux/sanechips/config-6.18
+@@ -81,7 +81,7 @@ CONFIG_CMA_SIZE_SEL_MBYTES=y
+ # CONFIG_CMA_SIZE_SEL_MIN is not set
+ # CONFIG_CMA_SIZE_SEL_PERCENTAGE is not set
+ # CONFIG_CMA_SYSFS is not set
+-CONFIG_CMDLINE="console=ttyAMA0,115200n8"
++CONFIG_CMDLINE="console=ttyAMA0,115200n8 ubi.mtd=ubi root=/dev/ubiblock0_0 rootfstype=squashfs rootwait"
+ CONFIG_CMDLINE_FORCE=y
+ CONFIG_COMMON_CLK=y
+ CONFIG_COMPACT_UNEVICTABLE_DEFAULT=1
+diff --git a/target/linux/sanechips/dts/zx279128s-zte-zxhn-f670l.dts b/target/linux/sanechips/dts/zx279128s-zte-zxhn-f670l.dts
+index f2a2e04..19db104 100644
+--- a/target/linux/sanechips/dts/zx279128s-zte-zxhn-f670l.dts
++++ b/target/linux/sanechips/dts/zx279128s-zte-zxhn-f670l.dts
+@@ -17,11 +17,13 @@
+ 
+ 	chosen {
+ 		stdout-path = "serial0:115200n8";
++		/* Keep decompression and early kernel allocations clear of U-Boot DMA. */
++		linux,usable-memory-range = <0x42000000 0x06000000>;
+ 	};
+ 
+ 	memory@40000000 {
+ 		device_type = "memory";
+-		reg = <0x40000000 0x10000000>;
++		reg = <0x40000000 0x08000000>;
+ 	};
+ 
+ 	/* U-Boot's Ethernet DMA buffers stay live after a TFTP boot */
+@@ -31,7 +33,7 @@
+ 		ranges;
+ 
+ 		bootloader-dma@40000000 {
+-			reg = <0x40000000 0x08000000>;
++			reg = <0x40000000 0x02000000>;
+ 			no-map;
+ 		};
+ 	};
+diff --git a/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c b/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c
+index 1b71fab..dea56e9 100644
+--- a/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c
++++ b/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c
+@@ -1332,7 +1332,9 @@ static int zx_eth_probe(struct platform_device *pdev)
+ 	adapter->buffer_pool = dma_alloc_coherent(dev, ZX_DMA_ARENA_SIZE,
+ 						  &adapter->buf_pool_dma, GFP_KERNEL);
+ 	if (!adapter->buffer_pool) {
+-		ret = -ENOMEM;
++		ret = dev_err_probe(dev, -ENOMEM,
++				    "cannot allocate %u MiB coherent DMA arena\n",
++				    ZX_DMA_ARENA_SIZE >> 20);
+ 		goto err_hashtable;
+ 	}
+ 	adapter->tab0 = adapter->buffer_pool + ZX_TAB0_OFFSET;
+diff --git a/target/linux/sanechips/image/Makefile b/target/linux/sanechips/image/Makefile
+index fe9f1b1..c8e63e7 100644
+--- a/target/linux/sanechips/image/Makefile
++++ b/target/linux/sanechips/image/Makefile
+@@ -16,13 +16,13 @@ endef
+ # free-buffer list at 0x41800000.  A kernel unpacked at 0x40008000 lands on
+ # top of them, and a frame that arrives during early boot makes the buffer
+ # manager read kernel bytes as buffer numbers: it locks up (no RX, no TX)
+-# and the hardware writes packet data into the kernel.  Load the initramfs
+-# kernel at 0x48008000 instead (AUTO_ZRELADDR unpacks it there); the RAM
+-# below 0x48000000 is left unused. The F670L flash kernel uses the same address.
++# and the hardware writes packet data into the kernel. The default entry
++# keeps decompression above 0x48000000. The 128 MiB F670L uses an entry
++# below that boundary and selects its decompression range in its device tree.
+ define Build/uImage-ramboot
+ 	$(if $(UIMAGE_TIME),SOURCE_DATE_EPOCH="$(UIMAGE_TIME)") \
+ 	mkimage -A $(LINUX_KARCH) -O linux -T kernel -C none \
+-		-a 0x48008000 -e 0x48008000 \
++		-a $(if $(1),$(1),0x48008000) -e $(if $(1),$(1),0x48008000) \
+ 		-n '$(call toupper,$(LINUX_KARCH)) $(VERSION_DIST) Linux-$(LINUX_VERSION)' \
+ 		-d $@ $@.new
+ 	mv $@.new $@
+@@ -63,11 +63,13 @@ define Device/zte_zxhn-f670l
+   DEVICE_MODEL := ZXHN F670L
+   DEVICE_DTS := zx279128s-zte-zxhn-f670l
+   DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap \
+-	kmod-usb-dwc2 kmod-usb3 kmod-usb-dwc3-generic-plat kmod-usb-ledtrig-usbport
+-  KERNEL_LOADADDR := 0x48008000
+-  KERNEL_ENTRY := 0x48008000
++	kmod-usb-dwc2 kmod-usb3 kmod-usb-dwc3-generic-plat kmod-usb-ledtrig-usbport \
++	block-mount kmod-usb-storage kmod-fs-ext4
++  KERNEL_LOADADDR := 0x44008000
++  KERNEL_ENTRY := 0x44008000
+   KERNEL_SIZE := 6272k
+-  KERNEL := kernel-bin | append-dtb | uImage-ramboot | zte-bank | \
++  KERNEL_INITRAMFS := kernel-bin | append-dtb | uImage-ramboot $$(KERNEL_LOADADDR)
++  KERNEL := kernel-bin | append-dtb | uImage-ramboot $$(KERNEL_LOADADDR) | zte-bank | \
+ 	check-size $$(KERNEL_SIZE)
+   IMAGES := sysupgrade.bin
+   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+diff --git a/target/linux/sanechips/patches-6.18/032-ARM-honor-usable-memory-range-in-appended-DTB.patch b/target/linux/sanechips/patches-6.18/032-ARM-honor-usable-memory-range-in-appended-DTB.patch
+new file mode 100644
+index 0000000..3d349f4
+--- /dev/null
++++ b/target/linux/sanechips/patches-6.18/032-ARM-honor-usable-memory-range-in-appended-DTB.patch
+@@ -0,0 +1,66 @@
++From: OpenWrt F670L V9 port
++Subject: [PATCH] ARM: honor usable memory range in an appended DTB
++
++The 128 MiB F670L cannot use a zImage entry at the next 128 MiB boundary.
++Honor its explicit usable-memory range before decompression so the
++uncompressed kernel and early allocations start above active Ethernet
++DMA. Preserve existing address selection for other appended DTBs.
++
++The early stack is only the .bss size plus 4 KiB above _edata, which is
++where an appended DTB starts, so the C call would overwrite the DTB it
++reads. Move the stack past the DTB first, to where the code after
++restart puts it once it has found the DTB.
++
++--- a/arch/arm/boot/compressed/head.S
+++++ b/arch/arm/boot/compressed/head.S
++@@ -289,10 +289,27 @@
++ 		 */
++ 		ldr	r2, [r1, #4]	@ get &_edata
++ 		add	r2, r2, r1	@ relocate it
++-		ldr	r2, [r2]	@ get DTB signature
++-		ldr	r3, =OF_DT_MAGIC
++-		cmp	r2, r3		@ do we have a DTB there?
++-		beq	1f		@ if yes, skip validation
+++		ldr	r3, [r2]	@ get DTB signature
+++		ldr	ip, =OF_DT_MAGIC
+++		cmp	r3, ip		@ do we have a DTB there?
+++		bne	0f
+++
+++		/*
+++		 * The stack lies inside the appended DTB. Move it past the
+++		 * DTB, where the code after restart puts it once it has found
+++		 * the DTB, so the C code below cannot corrupt the DTB.
+++		 */
+++		ldr	r3, [r2, #4]	@ get DTB size
+++		be32tocpu r3, ip
+++		add	r3, r3, #7	@ preserve 64-bit alignment
+++		bic	r3, r3, #7
+++		ldr	sp, [r1]	@ get stack location
+++		add	sp, sp, r1	@ apply relocation
+++		add	sp, sp, r3	@ skip the appended DTB
+++		mov	r1, r2
+++		bl	fdt_check_appended_mem_start
+++		b	1f
+++0:
++ #endif /* CONFIG_ARM_APPENDED_DTB */
++ 
++ 		/*
++--- a/arch/arm/boot/compressed/fdt_check_mem_start.c
+++++ b/arch/arm/boot/compressed/fdt_check_mem_start.c
++@@ -166,3 +166,16 @@
++ 	 */
++ 	return round_up(fdt_mem_start, SZ_2M);
++ }
+++
+++/*
+++ * Preserve PC-based placement for appended device trees unless they
+++ * explicitly limit usable RAM. The range is available before ATAG merging.
+++ */
+++uint32_t fdt_check_appended_mem_start(uint32_t mem_start, const void *fdt);
+++uint32_t fdt_check_appended_mem_start(uint32_t mem_start, const void *fdt)
+++{
+++	if (!get_prop(fdt, "/chosen", "linux,usable-memory-range", sizeof(fdt32_t)))
+++		return mem_start;
+++
+++	return fdt_check_mem_start(mem_start, fdt);
+++}

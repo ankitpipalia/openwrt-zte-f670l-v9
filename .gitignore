@@ -1,0 +1,14 @@
+.DS_Store
+openwrt-build/
+*.key
+*.pem
+*.command
+*.bin
+*.uImage
+*.apk
+*.tar.gz
+*.pcap
+*.pcapng
+known_hosts*
+authorized_keys*
+*.state

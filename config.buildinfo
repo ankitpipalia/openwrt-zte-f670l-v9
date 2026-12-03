@@ -1,0 +1,3 @@
+CONFIG_TARGET_sanechips=y
+CONFIG_TARGET_sanechips_generic=y
+CONFIG_TARGET_sanechips_generic_DEVICE_zte_zxhn-f670l=y
